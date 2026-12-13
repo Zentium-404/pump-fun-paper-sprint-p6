@@ -2,12 +2,15 @@ import { BPS, LAMPORTS_PER_SOL, runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, Curve, OrderInput } from './vendor/makefun-bot.ts';
 
 // All time is replay slot time. Amounts and reserve/fee arithmetic stay integer.
-const WINDOW = 75;
-const HALF_WINDOW = 25;
-const NORMAL_SIZE = 60_000_000n;
-const MIN_SIZE = 20_000_000n;
-const MAX_AGE = 4_500;
-const MAX_HOLD = 900;
+const WINDOW = 45;
+const HALF_WINDOW = 15;
+const NORMAL_SIZE = 100_000_000n;
+const BEST_SIZE = 150_000_000n;
+const MIN_SIZE = 80_000_000n;
+const MAX_AGE = 900;
+const MAX_CHAIN_SEQ = 160;
+const MAX_HOLD = 180;
+const MAX_ENTRY_ATTEMPTS = 64;
 
 interface Sample {
   slot: number;
@@ -21,12 +24,14 @@ interface Tape {
   lastSlot: number;
   samples: Sample[];
   feeBps: bigint;
+  chainSeq: number;
 }
 interface Entry {
   price: number;
   peak: number;
   slot: number;
   exitAttempts: number;
+  exiting: boolean;
 }
 interface Pressure {
   buys: bigint;
@@ -40,6 +45,9 @@ interface Pressure {
   high: number;
   firstPrice: number;
   count: number;
+  priorCount: number;
+  fastBuys: bigint;
+  fastSells: bigint;
 }
 
 const tapes = new Map<string, Tape>();
@@ -51,6 +59,7 @@ const roundTrips = new Set<string>();
 let peakEquity = 0n;
 let halted = false;
 let lastPrune = -1;
+let entryAttempts = 0;
 
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -70,39 +79,50 @@ function pressure(tape: Tape | undefined, slot: number): Pressure {
   let high = 0;
   let firstPrice = 0;
   let count = 0;
+  let priorCount = 0;
+  let fastBuys = 0n;
+  let fastSells = 0n;
   for (const sample of tape?.samples ?? []) {
     if (sample.slot < slot - WINDOW) continue;
     count++;
     if (firstPrice === 0) firstPrice = sample.price;
-    high = Math.max(high, sample.price);
+    // Current-slot trades must not define the high they are breaking out above.
+    if (sample.slot < slot) {
+      high = Math.max(high, sample.price);
+      priorCount++;
+    }
     if (sample.buy) {
       buys += sample.amount;
-      if (sample.amount >= 5_000_000n) {
-        wallets.set(sample.wallet, (wallets.get(sample.wallet) ?? 0n) + sample.amount);
-      }
     } else sells += sample.amount;
     const signed = sample.buy ? sample.amount : -sample.amount;
+    if (sample.wallet) wallets.set(sample.wallet, (wallets.get(sample.wallet) ?? 0n) + signed);
+    if (sample.slot > slot - 5) {
+      if (sample.buy) fastBuys += sample.amount;
+      else fastSells += sample.amount;
+    }
     if (sample.slot > slot - HALF_WINDOW) newestNet += signed;
     else if (sample.slot > slot - 2 * HALF_WINDOW) precedingNet += signed;
   }
   let largest = 0n;
+  let meaningfulWallets = 0;
   for (const wallet of [...wallets.keys()].sort(compare)) {
     const amount = wallets.get(wallet)!;
+    if (amount >= 50_000_000n) meaningfulWallets++;
     if (amount > largest) largest = amount;
   }
   return {
     buys, sells, net: buys - sells, newestNet, precedingNet,
-    wallets: wallets.size,
+    wallets: meaningfulWallets,
     dominance: buys > 0n ? Number(largest) / Number(buys) : 1,
     buyShare: buys + sells > 0n ? Number(buys) / Number(buys + sells) : 0,
-    high, firstPrice, count,
+    high, firstPrice, count, priorCount, fastBuys, fastSells,
   };
 }
 
 function distribution(p: Pressure): boolean {
-  return (p.sells >= 250_000_000n && p.buyShare < 0.35)
-    || (p.newestNet <= -200_000_000n && p.newestNet < p.precedingNet
-      && (p.net < 0n || p.newestNet <= -500_000_000n));
+  return (p.fastSells >= 150_000_000n && p.fastSells >= p.fastBuys * 2n)
+    || (p.newestNet <= -200_000_000n && p.newestNet < p.precedingNet)
+    || (p.sells >= 300_000_000n && p.buyShare < 0.40);
 }
 
 function liquidation(state: BotState, mint: string, tokens: bigint): bigint {
@@ -121,17 +141,25 @@ function ingest(state: BotState, batch: Batch): void {
     if (event.event !== 'TradeEvent') continue;
     let tape = tapes.get(event.mint);
     if (!tape) {
-      tape = { firstSlot: event.slot, lastSlot: event.slot, samples: [], feeBps: 125n };
+      tape = {
+        firstSlot: event.slot, lastSlot: event.slot, samples: [],
+        feeBps: BigInt(state.hello.fees.protocol_bps_fallback)
+          + BigInt(state.hello.fees.creator_bps_fallback), chainSeq: 0,
+      };
       tapes.set(event.mint, tape);
     }
     tape.lastSlot = event.slot;
-    tape.feeBps = BigInt(event.fee_basis_points) + BigInt(event.creator_fee_basis_points);
+    tape.feeBps = BigInt(event.fee_basis_points ?? state.hello.fees.protocol_bps_fallback)
+      + BigInt(event.creator_fee_basis_points ?? state.hello.fees.creator_bps_fallback);
+    tape.chainSeq = Math.max(tape.chainSeq,
+      event.chain_seq ?? state.curves.get(event.mint)?.trades ?? 0);
     const tokens = BigInt(event.virtual_token_reserves);
     const quote = BigInt(event.virtual_quote_reserves);
     if (tokens > 0n && quote > 0n) {
       tape.samples.push({
         slot: event.slot, buy: event.is_buy, wallet: event.user,
-        amount: BigInt(event.quote_amount), price: Number(quote) / Number(tokens),
+        amount: BigInt(event.quote_amount ?? event.sol_amount ?? '0'),
+        price: Number(quote) / Number(tokens),
       });
     }
     tape.samples = tape.samples.filter(sample => sample.slot >= state.slot - WINDOW);
@@ -166,7 +194,7 @@ function ingest(state: BotState, batch: Batch): void {
       }
     } else if (fill.side === 'buy' && !state.positions.has(fill.mint)) {
       entries.delete(fill.mint);
-      cooldown.set(fill.mint, state.slot + 30);
+      cooldown.set(fill.mint, state.slot + 150);
     }
   }
 
@@ -216,57 +244,69 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     let entry = entries.get(mint);
     if (!entry) {
       const estimate = Number(holding.cost_lamports) / Number(holding.token_amount);
-      entry = { price: estimate, peak: estimate, slot: state.slot, exitAttempts: 0 };
+      entry = { price: estimate, peak: estimate, slot: state.slot, exitAttempts: 0, exiting: false };
       entries.set(mint, entry);
     }
     entry.peak = Math.max(entry.peak, price);
+    for (const sample of tapes.get(mint)?.samples ?? []) {
+      if (sample.slot > entry.slot) entry.peak = Math.max(entry.peak, sample.price);
+    }
     const p = pressure(tapes.get(mint), state.slot);
-    const stop = price <= entry.price * 0.85;
-    const trailing = entry.peak >= entry.price * 1.10
-      && price <= Math.max(entry.price * 1.025, entry.peak * 0.94);
-    const profit = price >= entry.price * 1.25;
-    const stale = state.slot - entry.slot >= 240
-      && (state.slot - curve.reserves_slot >= 120 || (p.net <= 0n && price < entry.price * 1.05));
-    if (panic || stop || trailing || profit || distribution(p) || stale
+    const stop = price <= entry.price * 0.94;
+    const trailing = entry.peak >= entry.price * 1.06
+      && price <= Math.max(entry.price * 1.035, entry.peak * 0.96);
+    const profit = price >= entry.price * 1.14;
+    const stale = state.slot - entry.slot >= 60
+      && (state.slot - curve.reserves_slot >= 30
+        || (p.newestNet <= 0n && price < entry.price * 1.06));
+    const selling = distribution(p);
+    if (entry.exiting || panic || stop || trailing || profit || selling || stale
       || state.slot - entry.slot >= MAX_HOLD) {
+      // Preserve the exit decision through failed transactions and price rebounds.
+      entry.exiting = true;
       if (free < tx) continue;
       orders.push({
         side: 'sell', mint, token_amount: holding.token_amount,
-        max_slippage_bps: Math.min(4_000, (panic || stop || distribution(p) ? 2_000 : 1_200)
-          + entry.exitAttempts * 400),
+        max_slippage_bps: Math.min(2_500, (panic || stop || selling ? 1_200 : 500)
+          + entry.exitAttempts * 300),
       });
       entry.exitAttempts++;
       free -= tx;
     }
   }
-  if (panic) return orders;
+  if (panic || entryAttempts >= MAX_ENTRY_ATTEMPTS) return orders;
 
   const candidates: { mint: string; score: number; size: bigint }[] = [];
   for (const mint of [...tapes.keys()].sort(compare)) {
-    if (state.positions.has(mint) || pendingMints.has(mint)
+    if (bought.has(mint) || state.positions.has(mint) || pendingMints.has(mint)
       || (cooldown.get(mint) ?? -1) > state.slot) continue;
     const tape = tapes.get(mint)!;
     const curve = state.curves.get(mint);
-    if (!curve || curve.complete || state.slot - tape.lastSlot > 8) continue;
+    if (!curve || curve.complete || tape.lastSlot !== state.slot) continue;
     const age = state.slot - (curve.created_slot ?? tape.firstSlot);
-    if (age > (curve.created_slot === null ? 900 : MAX_AGE)
-      || curve.real_quote_reserves > 55n * LAMPORTS_PER_SOL
+    if (age > MAX_AGE || tape.chainSeq > MAX_CHAIN_SEQ
+      || curve.real_quote_reserves > 35n * LAMPORTS_PER_SOL
       || curve.real_token_reserves <= 0n) continue;
     const p = pressure(tape, state.slot);
     const price = spot(curve);
-    if (p.count < 4 || p.wallets < (defensive ? 4 : 3)
-      || p.net < (defensive ? 450_000_000n : 250_000_000n)
-      || p.buyShare < (defensive ? 0.74 : 0.66)
-      || p.dominance > (defensive ? 0.48 : 0.60)
-      || p.newestNet <= 0n || distribution(p)
-      || price < p.high * (defensive ? 0.995 : 0.985)
-      || p.firstPrice <= 0 || price < p.firstPrice * 1.01
-      || price > p.firstPrice * 1.65) continue;
-    const target = defensive ? NORMAL_SIZE / 2n : NORMAL_SIZE;
+    if (p.count < 8 || p.priorCount < 3 || p.wallets < (defensive ? 7 : 5)
+      || p.net < (defensive ? 1_500_000_000n : 1_000_000_000n)
+      || p.buyShare < (defensive ? 0.86 : 0.80)
+      || p.dominance > (defensive ? 0.25 : 0.30)
+      || p.precedingNet <= 0n || p.newestNet < 500_000_000n
+      || p.newestNet * 2n < p.precedingNet * 3n
+      || p.fastBuys <= p.fastSells || distribution(p)
+      || p.high <= 0 || price < p.high * 1.003 || price > p.high * 1.08
+      || p.firstPrice <= 0 || price < p.firstPrice * 1.04
+      || price > p.firstPrice * 1.30 || tape.feeBps > 200n) continue;
+    const best = p.wallets >= 7 && p.net >= 2_000_000_000n
+      && p.buyShare >= 0.88 && p.dominance <= 0.25
+      && p.newestNet >= p.precedingNet * 2n;
+    const target = !defensive && best ? BEST_SIZE : NORMAL_SIZE;
     const cap = state.maxBuyLamports(mint) * 9n / 10n;
     const size = target < cap ? target : cap;
     if (size < MIN_SIZE) continue;
-    const diversity = roundTrips.size < 24 && !bought.has(mint) ? 2 : 0;
+    const diversity = roundTrips.size < 24 && !sold.has(mint) ? 2 : 0;
     const score = diversity + p.buyShare * 2 + Math.min(p.wallets, 12) * 0.10
       + Math.min(Number(p.net) / Number(LAMPORTS_PER_SOL), 3) * 0.20 - p.dominance;
     candidates.push({ mint, score, size });
@@ -277,13 +317,15 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   // Keep most capital liquid; each fill is fully paid for including its tx fee.
   const cashFloor = BigInt(state.hello.capital.lamports) / 2n;
   for (const candidate of candidates) {
-    if (orders.length >= orderCap || committed >= positionCap) break;
+    if (orders.length >= orderCap || committed >= positionCap
+      || entryAttempts >= MAX_ENTRY_ATTEMPTS) break;
     if (free - candidate.size - tx < cashFloor) continue;
     const price = spot(state.curves.get(candidate.mint)!);
-    orders.push({ side: 'buy', mint: candidate.mint, quote_lamports: candidate.size, max_slippage_bps: 600 });
-    entries.set(candidate.mint, { price, peak: price, slot: state.slot, exitAttempts: 0 });
+    orders.push({ side: 'buy', mint: candidate.mint, quote_lamports: candidate.size, max_slippage_bps: 300 });
+    entries.set(candidate.mint, { price, peak: price, slot: state.slot, exitAttempts: 0, exiting: false });
     free -= candidate.size + tx;
     committed++;
+    entryAttempts++;
   }
   return orders;
 }

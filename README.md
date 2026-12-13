@@ -6,24 +6,38 @@ zero-dependency shim in `vendor/makefun-bot.ts` handles the wire and account sta
 
 ## Strategy
 
-- Track a trailing 75-slot trade window per mint, including quote inflow/outflow,
-  distinct meaningful buying wallets, wallet concentration, and trailing highs.
-- Enter fresh curves with at least three buying wallets, positive recent inflow,
-  at least 66% buy volume, and spot within 1.5% of the window high. Avoid old
-  curves, concentrated buying, overextended price moves, and accelerating selling.
-- Buy up to **0.06 SOL**, reduced to 90% of the live reserve cap when needed;
-  skip amounts below 0.02 SOL. Hold at most five positions and reserve half the
+- Track a trailing **45-slot** trade window per mint, including quote inflow/outflow,
+  net wallet contributions, prior-slot highs, and 15-slot/5-slot flow windows.
+- Require at least eight trades, three from prior slots, and **five wallets each
+  contributing at least 0.05 SOL net**. Enter only with at least **1 SOL net inflow**,
+  80% buy volume, and no wallet contributing more than 30% of buy volume. The newest
+  15-slot net flow must be at least 0.5 SOL and 1.5× the positive preceding window.
+- Spot must break **0.3% above the prior-slot local high**, without exceeding it by
+  8%; the full-window rise must be 4–30%. Require a current-slot trade, age at most
+  900 slots, `chain_seq` at most 160, and real SOL reserves at most 35 SOL. When
+  creation or chain metadata is absent, use first observation and observed trade
+  count. Skip completed/empty curves, distribution, and curve fees above 2% per side.
+- Buy up to **0.10 SOL**, or **0.15 SOL** only with seven net buying wallets,
+  2 SOL net inflow, 88% buy volume, concentration at most 25%, and 2× acceleration.
+  Reduce to 90% of the live reserve cap; skip sizes below 0.08 SOL.
+  Hold at most five positions and reserve half the
   initial cash. Account for pending buys, position commitments, and transaction
   fees before submitting new orders.
-- Prefer previously untraded mints until 24 distinct qualifying round trips have
-  been observed. A qualifying mint has at least 0.01 SOL of filled buys and sells.
-  This encourages diversification without bypassing signal filters.
-- Sell the entire position at approximately **1.25×** entry spot, below **0.85×**,
-  or on strong distribution. Once the peak reaches 1.10×, trail it by 6%, with a
-  1.025× entry floor. Exit stale momentum and positions held for 900 slots.
-  Failed/rejected exits can be retried with progressively wider slippage limits.
+- Never re-enter a mint after a filled buy. Limit the replay to **64 buy submissions**,
+  including failed/rejected attempts, with a 150-slot retry cooldown. Track filled
+  buy/sell volume and distinct qualifying round trips (at least 0.01 SOL each side).
+  Selection thresholds are never relaxed to force the 20-mint guardrail.
+- Sell the entire position at approximately **1.14×** entry spot or below **0.94×**.
+  Activate trailing at **1.06×**, retain **96% of peak**, and use a 1.035× entry
+  floor. Include observed intra-batch peaks after the fill slot. Exit immediately
+  when five-slot sells exceed buys by at least 2× and total at least 0.15 SOL, or
+  on negative 15-slot flow of at least 0.2 SOL or broad sell dominance. Exit fading
+  momentum after 60 slots and all positions after 180 slots.
+  Exit decisions remain latched through failures; retry with progressively wider
+  slippage. Initial entry slippage is 3%, ordinary exit slippage 5%, urgent exit
+  slippage 12%; exit retries are capped at 25%.
 - Estimate equity using fee-adjusted constant-product liquidation values, capped
-  by real SOL reserves. At 15% peak drawdown, halve entry size and tighten
+  by real SOL reserves. At 15% peak drawdown, disable larger sizes and tighten
   selection, with at most three positions. At 25%, liquidate and suspend entries;
   reaching 30% permanently halts entries for that replay.
 
@@ -50,11 +64,12 @@ Syntax checking:
 node --experimental-strip-types --check main.ts
 ```
 
-Synthetic replays check protocol handling, entries and exits, pending-order
-deduplication, fee/cash and reserve limits, wallet concentration filtering,
-drawdown behavior, diversification, and byte-for-byte repeatability. They do not
-establish real replay profitability or guarantee the competition's 20-mint or
-50%-drawdown guardrails under unseen market data and delayed fills.
+Verification uses a minimal hello/batch/done sequence, sparse event metadata,
+and targeted synthetic entry/exit scenarios, including byte-for-byte repeatability.
+Synthetic checks do not establish real replay profitability or the achieved win
+rate. The target is tens of higher-quality entries and a win rate above 50%; the
+competition still requires at least 20 distinct qualifying mints and drawdown at
+most 50%, which must be measured on the actual replay.
 
 ## License
 

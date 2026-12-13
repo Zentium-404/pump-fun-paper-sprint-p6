@@ -8,25 +8,31 @@ zero-dependency shim in `vendor/makefun-bot.ts` handles the wire and account sta
 
 - Track a trailing **45-slot** trade window per mint, including quote inflow/outflow,
   net wallet contributions, prior-slot highs, and 15-slot/5-slot flow windows.
-- Require at least eight trades, three from prior slots, and **five wallets each
-  contributing at least 0.05 SOL net**. Enter only with at least **1 SOL net inflow**,
-  80% buy volume, and no wallet contributing more than 30% of buy volume. The newest
-  15-slot net flow must be at least 0.5 SOL and 1.5× the positive preceding window.
-- Spot must break **0.3% above the prior-slot local high**, without exceeding it by
-  8%; the full-window rise must be 4–30%. Require a current-slot trade, age at most
+- Require at least six trades, two from prior slots, and **four wallets each
+  contributing at least 0.05 SOL net**. Enter only with at least **0.65 SOL net inflow**,
+  75% buy volume, and no wallet contributing more than 35% of buy volume. The newest
+  15-slot net flow must be at least 0.3 SOL and at least the positive preceding
+  window; five-slot buys must still exceed sells.
+- Spot must break **0.1% above the prior-slot local high**, without exceeding it by
+  8%; the full-window rise must be 2.5–30%. Require a current-slot trade, age at most
   900 slots, `chain_seq` at most 160, and real SOL reserves at most 35 SOL. When
   creation or chain metadata is absent, use first observation and observed trade
   count. Skip completed/empty curves, distribution, and curve fees above 2% per side.
-- Buy up to **0.10 SOL**, or **0.15 SOL** only with seven net buying wallets,
+- Buy up to **0.06 SOL**, or **0.15 SOL** only with seven net buying wallets,
   2 SOL net inflow, 88% buy volume, concentration at most 25%, and 2× acceleration.
-  Reduce to 90% of the live reserve cap; skip sizes below 0.08 SOL.
+  Reduce to 90% of the live reserve cap; skip sizes below **0.03 SOL**.
+  Cap committed open exposure at **0.75 SOL**, counting held cost, pending buys,
+  and new orders without assuming pending sells have filled.
   Hold at most five positions and reserve half the
   initial cash. Account for pending buys, position commitments, and transaction
   fees before submitting new orders.
 - Never re-enter a mint after a filled buy. Limit the replay to **64 buy submissions**,
   including failed/rejected attempts, with a 150-slot retry cooldown. Track filled
   buy/sell volume and distinct qualifying round trips (at least 0.01 SOL each side).
-  Selection thresholds are never relaxed to force the 20-mint guardrail.
+  Prefer never-attempted mints over retries, then rank by flow quality with a mint
+  tie-break. This spreads entries across fresh coins rather than repeated failures.
+  The relaxed base filters target roughly **30–60 entries across 20–30+ mints**
+  over six hours while preserving multi-wallet inflow and momentum confirmation.
 - Sell the entire position at approximately **1.14×** entry spot or below **0.94×**.
   Activate trailing at **1.06×**, retain **96% of peak**, and use a 1.035× entry
   floor. Include observed intra-batch peaks after the fill slot. Exit immediately
@@ -37,8 +43,11 @@ zero-dependency shim in `vendor/makefun-bot.ts` handles the wire and account sta
   slippage. Initial entry slippage is 3%, ordinary exit slippage 5%, urgent exit
   slippage 12%; exit retries are capped at 25%.
 - Estimate equity using fee-adjusted constant-product liquidation values, capped
-  by real SOL reserves. At 15% peak drawdown, disable larger sizes and tighten
-  selection, with at most three positions. At 25%, liquidate and suspend entries;
+  by real SOL reserves. Above **10% peak drawdown**, revert to v2 entry thresholds:
+  eight trades, three prior-slot trades, five net buying wallets, 1 SOL net inflow,
+  80% buy share, at most 30% concentration, 0.5 SOL newest inflow with 1.5×
+  acceleration, a 0.3% breakout, and a 4–30% full-window rise. Disable larger sizes
+  (target 0.10 SOL) and allow at most three positions. At 25%, liquidate and suspend entries;
   reaching 30% permanently halts entries for that replay.
 
 Amounts, caps, and fee calculations use `bigint`; floating point is used for
